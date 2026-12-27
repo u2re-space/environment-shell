@@ -31,6 +31,7 @@ import { getOrCreateEnvironmentOverlayMount } from "./environment-overlay.ts";
 import { mountUiWindow, readEnvWindowZBoost } from "./window/window/mount-ui-window.js";
 import type { EnvWindowTaskDescriptor } from "./components/taskbar/element/TaskBar.js";
 import { tryLaunchSiblingView } from "fl-ui/speed-dial/action-registry";
+import { buildSpeedDialViewPathHref, openInDetachedBrowserWindow } from "fl-ui/speed-dial/launcher-state";
 
 /** Direct-child managed window tagged via {@link mountUiWindow}'s `managedViewKey`. */
 function findKeyedFrame(workspace: HTMLElement, key: string): HTMLElement | null {
@@ -108,6 +109,8 @@ type ManagedWindow = {
     disposeFrame: () => void;
     /** Populated after async view mount; called on close. */
     disposeView?: () => void;
+    /** Original open params so detach can rebuild the same view URL in a separate window. */
+    params?: Record<string, string>;
 };
 
 const VIEW_TITLES: Record<string, string> = {
@@ -221,6 +224,8 @@ export type WorkspaceWindowLayer = {
     minimizeAllWindows: () => void;
     /** Close / dispose a managed window. */
     closeWindow: (viewId: string) => boolean;
+    /** Move a managed window into a separate browser window. */
+    detachWindow: (viewId: string) => boolean;
     /** Clear window focus markers (e.g. when Home task is selected). */
     blurWindows: () => void;
     /** Dispose all managed windows (explicit close-all / leave view). */
@@ -362,6 +367,86 @@ export function createWorkspaceWindowLayer(
         return defaultViewLoaderForId(id);
     };
 
+    const disposeManagedWindow = (key: string): boolean => {
+        const m = managed.get(key);
+        if (!m) return false;
+        managed.delete(key);
+        if (focusedKey === key) focusedKey = null;
+        try {
+            m.disposeView?.();
+        } catch {
+            /* optional */
+        }
+        try {
+            m.disposeFrame();
+        } catch {
+            /* already detached */
+        }
+        emitTasking();
+        return true;
+    };
+
+    const detachHrefFor = (key: string, rec: ManagedWindow): string => {
+        const rawParams = { ...(rec.params || {}) };
+        const isBrowser = key.startsWith("browser:");
+        const id = isBrowser ? "browser" : normalizeMarkdownViewWindowId(key) || key;
+        if (isBrowser) {
+            const frame = findKeyedFrame(workspace, key);
+            const iframe = frame?.querySelector?.("iframe.wf-browser__frame") as HTMLIFrameElement | null;
+            const input = frame?.querySelector?.("input.wf-browser__url") as HTMLInputElement | null;
+            const liveUrl = String(iframe?.src || input?.value || "").trim();
+            const external = liveUrl || readOpenViewExternalUrl({ params: rawParams });
+            if (external && /^https?:\/\//i.test(external)) return external;
+        }
+        const baseHref = buildSpeedDialViewPathHref(id, true, { native: true });
+        if (!baseHref) return "";
+        try {
+            const url = new URL(baseHref, globalThis.location?.href || undefined);
+            const content = String(rawParams.content || "");
+            if (content.trim()) {
+                const detachKey = `cwsp-detach-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+                const payload = JSON.stringify({
+                    content,
+                    filename: rawParams.filename || rawParams.name || "",
+                    source: rawParams.src || rawParams.source || rawParams.url || rawParams.path || ""
+                });
+                try {
+                    globalThis.sessionStorage?.setItem?.(detachKey, payload);
+                } catch {
+                    /* quota / non-DOM */
+                }
+                try {
+                    globalThis.localStorage?.setItem?.(detachKey, payload);
+                } catch {
+                    /* quota / non-DOM */
+                }
+                url.searchParams.set("detachKey", detachKey);
+            }
+            for (const [k, v] of Object.entries(rawParams)) {
+                if (!v) continue;
+                if (k === "content" || k === "native" || k === "shell" || k === "view") continue;
+                if (url.searchParams.has(k)) continue;
+                url.searchParams.set(k, String(v));
+            }
+            return url.href;
+        } catch {
+            return baseHref;
+        }
+    };
+
+    const detachWindow = (viewId: string): boolean => {
+        const key = normalizeMarkdownViewWindowId(String(viewId || ""));
+        const rec = managed.get(key);
+        if (!rec || !findKeyedFrame(workspace, key)) return false;
+        const href = detachHrefFor(key, rec);
+        if (!href) return false;
+        if (!openInDetachedBrowserWindow(href)) {
+            shellContext.showMessage?.("Unable to detach window (popup blocked?)");
+            return false;
+        }
+        return disposeManagedWindow(key);
+    };
+
     const openReaderWindow = (): void => {
         const rw = options.readerWindow;
         if (!rw?.content) return;
@@ -394,6 +479,9 @@ export function createWorkspaceWindowLayer(
         let disposeFrame: () => void = () => {};
         disposeFrame = mountUiWindow(workspace, model, rw.content, () => elevateModel(model, key), {
             managedViewKey: key,
+            onDetach: () => {
+                detachWindow(key);
+            },
             onChromeChange: emitTasking,
             onClose: () => {
                 // WHY: delete first so disposeFrame re-entry cannot dispose twice.
@@ -409,7 +497,7 @@ export function createWorkspaceWindowLayer(
                 emitTasking();
             }
         });
-        managed.set(key, { key, model, disposeFrame });
+        managed.set(key, { key, model, disposeFrame, params: {} });
         elevateModel(model, key);
     };
 
@@ -472,6 +560,7 @@ export function createWorkspaceWindowLayer(
 
         const existing = managed.get(managedKey);
         if (existing && findKeyedFrame(workspace, managedKey)) {
+            existing.params = { ...(existing.params || {}), ...params };
             elevateModel(existing.model, managedKey);
             /* WHY: reopen / boot navigate must still promote to native immersive. */
             if (wantNative && existing.model.nativeMode) {
@@ -566,6 +655,9 @@ export function createWorkspaceWindowLayer(
         disposeFrame = mountUiWindow(workspace, model, body, () => elevateModel(model, managedKey), {
             managedViewKey: managedKey,
             startNative: wantNative,
+            onDetach: () => {
+                detachWindow(managedKey);
+            },
             onChromeChange: emitTasking,
             onClose: () => {
                 // WHY: delete first so disposeFrame re-entry cannot dispose twice.
@@ -591,7 +683,13 @@ export function createWorkspaceWindowLayer(
             exitNativeExcept(managedKey);
         }
 
-        const rec: ManagedWindow = { key: managedKey, model, disposeFrame, disposeView: undefined };
+        const rec: ManagedWindow = {
+            key: managedKey,
+            model,
+            disposeFrame,
+            disposeView: undefined,
+            params: { ...params }
+        };
         managed.set(managedKey, rec);
         elevateModel(model, managedKey);
 
@@ -708,22 +806,7 @@ export function createWorkspaceWindowLayer(
 
     const closeWindow = (viewId: string): boolean => {
         const id = normalizeMarkdownViewWindowId(String(viewId || ""));
-        const m = managed.get(id);
-        if (!m) return false;
-        managed.delete(id);
-        if (focusedKey === id) focusedKey = null;
-        try {
-            m.disposeView?.();
-        } catch {
-            /* optional */
-        }
-        try {
-            m.disposeFrame();
-        } catch {
-            /* already detached */
-        }
-        emitTasking();
-        return true;
+        return disposeManagedWindow(id);
     };
 
     const blurWindows = (): void => {
@@ -789,6 +872,7 @@ export function createWorkspaceWindowLayer(
         minimizeWindow,
         minimizeAllWindows,
         closeWindow,
+        detachWindow,
         blurWindows,
         closeAllWindows,
         enterNative,

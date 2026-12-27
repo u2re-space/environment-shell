@@ -135,6 +135,9 @@ const VIEW_TITLES: Record<string, string> = {
     person: "Contacts"
 };
 
+/** Views whose complex interactive controls stay in plain DOM instead of HTML-in-Canvas. */
+const DOM_ONLY_WINDOW_VIEW_IDS = new Set(["settings"]);
+
 /** Stable managed-window key so each URL can have its own floating frame. */
 function browserWindowKey(url: string): string {
     const href = String(url || "").trim();
@@ -649,8 +652,8 @@ export function createWorkspaceWindowLayer(
         }
 
         const loader = viewLoaderForId(id);
-        const viewLayer = createWindowViewCanvasLayer();
-        const body = viewLayer.host;
+        const viewLayer = DOM_ONLY_WINDOW_VIEW_IDS.has(id) ? null : createWindowViewCanvasLayer();
+        const body = viewLayer?.host ?? document.createElement("div");
         body.classList.add("wf-view-host", "env-ui-window__view-host");
         body.setAttribute("part", "view-host");
         /* WHY: async import can take a beat — never leave a blank native frame with no feedback. */
@@ -719,7 +722,7 @@ export function createWorkspaceWindowLayer(
             disposeFrame,
             disposeView: undefined,
             params: { ...params },
-            disposeLayer: () => viewLayer.dispose()
+            disposeLayer: viewLayer ? () => viewLayer.dispose() : undefined
         };
         managed.set(managedKey, rec);
         elevateModel(model, managedKey);

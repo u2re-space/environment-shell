@@ -444,6 +444,12 @@ export function createWorkspaceWindowLayer(
             shellContext.showMessage?.("Unable to detach window (popup blocked?)");
             return false;
         }
+        const frame = findKeyedFrame(workspace, key);
+        const close = (frame as HTMLElement & { closeWindow?: () => void } | null)?.closeWindow;
+        if (frame && typeof close === "function") {
+            close.call(frame);
+            return true;
+        }
         return disposeManagedWindow(key);
     };
 
@@ -806,6 +812,12 @@ export function createWorkspaceWindowLayer(
 
     const closeWindow = (viewId: string): boolean => {
         const id = normalizeMarkdownViewWindowId(String(viewId || ""));
+        const frame = findKeyedFrame(workspace, id);
+        const close = (frame as HTMLElement & { closeWindow?: () => void } | null)?.closeWindow;
+        if (frame && typeof close === "function") {
+            close.call(frame);
+            return true;
+        }
         return disposeManagedWindow(id);
     };
 

@@ -34,10 +34,14 @@ export function getOrCreateEnvironmentOverlayMount(host: HTMLElement): HTMLEleme
         el.slot = SHELL_SLOT.overlay;
         // Light-DOM slotted overlays keep document CSS (ContextMenu styles) and must z-beat chrome.
         el.style.cssText = `position:absolute;inset:0;pointer-events:none;z-index:${ENV_OVERLAY_Z};box-sizing:border-box;`;
+        el.dataset.domCanvasLayer = "top";
+        el.dataset.domCanvasMode = "dom";
         host.appendChild(el);
         return el;
     }
     el.style.cssText = `position:fixed;inset:0;pointer-events:none;z-index:${ENV_OVERLAY_Z};box-sizing:border-box;`;
+    el.dataset.domCanvasLayer = "top";
+    el.dataset.domCanvasMode = "dom";
     host.appendChild(el);
     return el;
 }

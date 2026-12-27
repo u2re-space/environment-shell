@@ -40,6 +40,7 @@ ensureVirtualKeyboardOverlay();
 export * from "./components/statusbar/statusbar";
 export * from "./components/taskbar/element/TaskBar";
 export * from "./components/wallpaper";
+export * from "./canvas-layers";
 export * from "./components/flyout/ChromeFlyout";
 export * from "./components/calendar/CalendarFlyout";
 export * from "./components/settings/QuickSettings";

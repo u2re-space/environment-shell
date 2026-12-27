@@ -28,6 +28,7 @@ import {
 } from "./window/views/markdown-view-window.ts";
 import { mountViewModule } from "./window/views/view-mount.ts";
 import { getOrCreateEnvironmentOverlayMount } from "./environment-overlay.ts";
+import { createWindowViewCanvasLayer } from "./canvas-layers.ts";
 import { mountUiWindow, readEnvWindowZBoost } from "./window/window/mount-ui-window.js";
 import type { EnvWindowTaskDescriptor } from "./components/taskbar/element/TaskBar.js";
 import { tryLaunchSiblingView } from "fl-ui/speed-dial/action-registry";
@@ -111,6 +112,8 @@ type ManagedWindow = {
     disposeView?: () => void;
     /** Original open params so detach can rebuild the same view URL in a separate window. */
     params?: Record<string, string>;
+    /** HTML-in-Canvas view layer cleanup. */
+    disposeLayer?: () => void;
 };
 
 const VIEW_TITLES: Record<string, string> = {
@@ -382,6 +385,11 @@ export function createWorkspaceWindowLayer(
         } catch {
             /* already detached */
         }
+        try {
+            m.disposeLayer?.();
+        } catch {
+            /* optional */
+        }
         emitTasking();
         return true;
     };
@@ -482,8 +490,11 @@ export function createWorkspaceWindowLayer(
         });
         topZ.value = model.z.value;
 
+        const readerLayer = createWindowViewCanvasLayer();
+        readerLayer.host.append(rw.content);
+        readerLayer.setContent(rw.content);
         let disposeFrame: () => void = () => {};
-        disposeFrame = mountUiWindow(workspace, model, rw.content, () => elevateModel(model, key), {
+        disposeFrame = mountUiWindow(workspace, model, readerLayer.host, () => elevateModel(model, key), {
             managedViewKey: key,
             onDetach: () => {
                 detachWindow(key);
@@ -500,10 +511,15 @@ export function createWorkspaceWindowLayer(
                 } catch {
                     /* already detached */
                 }
+                try {
+                    m.disposeLayer?.();
+                } catch {
+                    /* optional */
+                }
                 emitTasking();
             }
         });
-        managed.set(key, { key, model, disposeFrame, params: {} });
+        managed.set(key, { key, model, disposeFrame, params: {}, disposeLayer: () => readerLayer.dispose() });
         elevateModel(model, key);
     };
 
@@ -631,8 +647,9 @@ export function createWorkspaceWindowLayer(
         }
 
         const loader = viewLoaderForId(id);
-        const body = document.createElement("div");
-        body.className = "wf-view-host env-ui-window__view-host";
+        const viewLayer = createWindowViewCanvasLayer();
+        const body = viewLayer.host;
+        body.classList.add("wf-view-host", "env-ui-window__view-host");
         body.setAttribute("part", "view-host");
         /* WHY: async import can take a beat — never leave a blank native frame with no feedback. */
         {
@@ -681,6 +698,11 @@ export function createWorkspaceWindowLayer(
                 } catch {
                     /* already detached */
                 }
+                try {
+                    m.disposeLayer?.();
+                } catch {
+                    /* optional */
+                }
                 emitTasking();
             }
         });
@@ -694,7 +716,8 @@ export function createWorkspaceWindowLayer(
             model,
             disposeFrame,
             disposeView: undefined,
-            params: { ...params }
+            params: { ...params },
+            disposeLayer: () => viewLayer.dispose()
         };
         managed.set(managedKey, rec);
         elevateModel(model, managedKey);
@@ -764,6 +787,7 @@ export function createWorkspaceWindowLayer(
         for (const m of managed.values()) {
             m.disposeView?.();
             m.disposeFrame();
+            m.disposeLayer?.();
         }
         managed.clear();
         focusedKey = null;
@@ -846,6 +870,11 @@ export function createWorkspaceWindowLayer(
                 m.disposeFrame();
             } catch {
                 /* already detached */
+            }
+            try {
+                m.disposeLayer?.();
+            } catch {
+                /* optional */
             }
         }
         managed.clear();

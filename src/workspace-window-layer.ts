@@ -33,6 +33,7 @@ import { mountUiWindow, readEnvWindowZBoost } from "./window/window/mount-ui-win
 import type { EnvWindowTaskDescriptor } from "./components/taskbar/element/TaskBar.js";
 import { tryLaunchSiblingView } from "fl-ui/speed-dial/action-registry";
 import { buildSpeedDialViewPathHref, openInDetachedBrowserWindow } from "fl-ui/speed-dial/launcher-state";
+import { publicHrefForView } from "com/config/ecosystem-skus";
 
 /** Direct-child managed window tagged via {@link mountUiWindow}'s `managedViewKey`. */
 function findKeyedFrame(workspace: HTMLElement, key: string): HTMLElement | null {
@@ -406,7 +407,8 @@ export function createWorkspaceWindowLayer(
             const external = liveUrl || readOpenViewExternalUrl({ params: rawParams });
             if (external && /^https?:\/\//i.test(external)) return external;
         }
-        const baseHref = buildSpeedDialViewPathHref(id, true, { native: true });
+        const baseHref =
+            publicHrefForView(id) || buildSpeedDialViewPathHref(id, true, { native: true });
         if (!baseHref) return "";
         try {
             const url = new URL(baseHref, globalThis.location?.href || undefined);

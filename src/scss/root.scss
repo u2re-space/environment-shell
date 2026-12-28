@@ -83,7 +83,8 @@
     --env-mobile-dock-reserve: 3rem;
     --env-shell-chrome-stack-reserve: var(--env-mobile-dock-reserve);
 
-    @media (min-width: #{v.$bp-desktop-min}) {
+    /* Desktop-only reserve: landscape phones still use mobile chrome/windows. */
+    @media (min-width: #{v.$bp-desktop-min}) and (hover: hover) and (pointer: fine) {
         --env-shell-chrome-stack-reserve: 2.5rem;
         --env-mobile-dock-reserve: 0px;
     }

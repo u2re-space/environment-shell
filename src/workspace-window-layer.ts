@@ -128,6 +128,17 @@ type ManagedWindow = {
     disposeLayer?: () => void;
     /** PWA iframe embed host (plain DOM, no canvas layer). */
     iframe?: boolean;
+    /** Current mounted/iframe view (titlebar menu can switch main/settings/history). */
+    currentView?: string;
+    /** Original app/view section this window belongs to (menu "main section" target). */
+    baseView?: string;
+    baseParams?: Record<string, string>;
+    /** Current DOM view host (replacement target when switching views). */
+    viewHost?: HTMLElement;
+    /** Iframe child handshake / queued navigation. */
+    iframeReady?: boolean;
+    pendingIframeView?: string;
+    pendingIframeParams?: Record<string, string>;
 };
 
 const VIEW_TITLES: Record<string, string> = {
@@ -290,8 +301,8 @@ export function createWorkspaceWindowLayer(
             if (!findKeyedFrame(workspace, m.key)) continue;
             out.push({
                 id: m.key,
-                title: m.model.title || titleForView(m.key, options.viewTitles),
-                icon: iconForManagedKey(m.key),
+                title: m.model.title || titleForView(m.currentView || m.key, options.viewTitles),
+                icon: iconForManagedKey(m.currentView || m.key),
                 focused: focusedKey === m.key,
                 minimized: Boolean(m.model.minimized.value),
                 visible: Boolean(m.model.visible.value),
@@ -388,6 +399,138 @@ export function createWorkspaceWindowLayer(
         return defaultViewLoaderForId(id);
     };
 
+    const sendIframeNavigate = (
+        embed: HTMLIFrameElement,
+        viewId: string,
+        params: Record<string, string> = {}
+    ): boolean => {
+        try {
+            embed.contentWindow?.postMessage({ type: "cwsp:iframe-navigate", view: viewId, params }, "*");
+            return true;
+        } catch {
+            return false;
+        }
+    };
+
+    const mountDomViewForWindow = (
+        rec: ManagedWindow,
+        viewId: string,
+        params: Record<string, string> = {},
+        mountOptions?: ViewOptions
+    ): boolean => {
+        const key = rec.key;
+        const frame = findKeyedFrame(workspace, key);
+        if (!frame) return false;
+        try {
+            rec.disposeView?.();
+        } catch {
+            /* optional */
+        }
+        rec.disposeView = undefined;
+        try {
+            rec.disposeLayer?.();
+        } catch {
+            /* optional */
+        }
+        rec.disposeLayer = undefined;
+        const oldHost =
+            rec.viewHost ||
+            (frame.querySelector(":scope > .env-ui-window__body") as HTMLElement | null);
+        if (oldHost?.parentElement) oldHost.remove();
+
+        const loader = viewLoaderForId(viewId);
+        const viewLayer = DOM_ONLY_WINDOW_VIEW_IDS.has(viewId) ? null : createWindowViewCanvasLayer();
+        const body = viewLayer?.host ?? document.createElement("div");
+        body.classList.add("wf-view-host", "env-ui-window__view-host", "env-ui-window__body");
+        body.setAttribute("part", "view-host");
+        body.slot = "content";
+        rec.viewHost = body;
+        rec.disposeLayer = viewLayer ? () => viewLayer.dispose() : undefined;
+        rec.currentView = viewId;
+        rec.params = { ...params };
+
+        const title = titleForView(viewId, options.viewTitles);
+        rec.model.title = title;
+        const titleEl = frame.querySelector(".env-ui-window__title");
+        if (titleEl) titleEl.textContent = title;
+        frame.setAttribute("data-current-view", viewId);
+        frame.append(body);
+
+        if (!loader) {
+            body.replaceChildren(placeholderBody(viewId, options.viewTitles));
+            emitTasking();
+            return true;
+        }
+        const viewParams = { ...params };
+        const mountOpts: ViewOptions = { ...(mountOptions || {}), shellContext, params: viewParams };
+        void mountViewModule(loader, body, mountOpts).then(
+            (unmountView) => {
+                if (disposed || managed.get(key) !== rec) {
+                    unmountView();
+                    return;
+                }
+                rec.disposeView = unmountView;
+            },
+            (err) => {
+                console.error(`[workspace-window-layer] mountViewModule failed for view "${viewId}"`, err);
+                body.replaceChildren(placeholderBody(viewId, options.viewTitles));
+            }
+        );
+        emitTasking();
+        return true;
+    };
+
+    const switchManagedWindowView = (
+        key: string,
+        targetRaw: string,
+        explicitParams?: Record<string, string>
+    ): boolean => {
+        const target = normalizeMarkdownViewWindowId(String(targetRaw || "").trim()) ||
+            String(targetRaw || "").trim().toLowerCase();
+        const rec = managed.get(key);
+        if (!rec) return false;
+        const baseView =
+            normalizeMarkdownViewWindowId(String(rec.baseView || rec.key || "").trim()) ||
+            String(rec.baseView || rec.key || "").trim().toLowerCase();
+        const isMain = Boolean(baseView) && target === baseView;
+        if (target !== "settings" && target !== "history" && !isMain) return false;
+        const frame = findKeyedFrame(workspace, key);
+        if (!frame) return false;
+        const targetParams = explicitParams ?? (isMain ? rec.baseParams || {} : {});
+        if (rec.currentView === target) return true;
+        if (rec.iframe) {
+            const embed = frame.querySelector("iframe.wf-embed__frame") as HTMLIFrameElement | null;
+            if (!embed) return false;
+            let ready = rec.iframeReady === true;
+            if (!ready) {
+                try {
+                    ready = Boolean(embed.contentDocument?.readyState === "complete");
+                } catch {
+                    ready = false;
+                }
+            }
+            if (ready) {
+                if (!sendIframeNavigate(embed, target, targetParams)) return false;
+                rec.pendingIframeView = undefined;
+                rec.pendingIframeParams = undefined;
+            } else {
+                rec.pendingIframeView = target;
+                rec.pendingIframeParams = { ...targetParams };
+            }
+            rec.currentView = target;
+            rec.params = { ...targetParams, view: target };
+            const title = titleForView(target, options.viewTitles);
+            rec.model.title = title;
+            embed.title = title;
+            const titleEl = frame.querySelector(".env-ui-window__title");
+            if (titleEl) titleEl.textContent = title;
+            frame.setAttribute("data-current-view", target);
+            emitTasking();
+            return true;
+        }
+        return mountDomViewForWindow(rec, target, targetParams, undefined);
+    };
+
     const disposeManagedWindow = (key: string): boolean => {
         const m = managed.get(key);
         if (!m) return false;
@@ -468,7 +611,9 @@ export function createWorkspaceWindowLayer(
     const detachHrefFor = (key: string, rec: ManagedWindow, prebuiltDetachKey = ""): string => {
         const rawParams = { ...(rec.params || {}) };
         const isBrowser = key.startsWith("browser:");
-        const id = isBrowser ? "browser" : normalizeMarkdownViewWindowId(key) || key;
+        const id = isBrowser
+            ? "browser"
+            : normalizeMarkdownViewWindowId(rec.currentView || key) || rec.currentView || key;
         if (isBrowser) {
             const frame = findKeyedFrame(workspace, key);
             const iframe = frame?.querySelector?.("iframe.wf-browser__frame") as HTMLIFrameElement | null;
@@ -480,7 +625,12 @@ export function createWorkspaceWindowLayer(
         if (rec.iframe) {
             const frame = findKeyedFrame(workspace, key);
             const embed = frame?.querySelector?.("iframe.wf-embed__frame") as HTMLIFrameElement | null;
-            const live = String(embed?.src || "").trim();
+            let live = "";
+            try {
+                live = String(embed?.contentWindow?.location?.href || embed?.src || "").trim();
+            } catch {
+                live = String(embed?.src || "").trim();
+            }
             if (live && /^https?:\/\//i.test(live)) {
                 try {
                     const u = new URL(live);
@@ -649,6 +799,13 @@ export function createWorkspaceWindowLayer(
         let disposeFrame: () => void = () => {};
         disposeFrame = mountUiWindow(workspace, model, readerLayer.host, () => elevateModel(model, key), {
             managedViewKey: key,
+            windowMenu: {
+                mainLabel: titleForView("viewer", options.viewTitles),
+                mainIcon: iconForManagedKey("viewer"),
+                onSelect: (item) => {
+                    switchManagedWindowView(key, item === "main" ? "viewer" : item);
+                }
+            },
             onDetach: () => {
                 detachWindow(key);
             },
@@ -672,7 +829,17 @@ export function createWorkspaceWindowLayer(
                 emitTasking();
             }
         });
-        managed.set(key, { key, model, disposeFrame, params: {}, disposeLayer: () => readerLayer.dispose() });
+        managed.set(key, {
+            key,
+            model,
+            disposeFrame,
+            params: {},
+            disposeLayer: () => readerLayer.dispose(),
+            currentView: "viewer",
+            baseView: "viewer",
+            baseParams: {},
+            viewHost: readerLayer.host
+        });
         elevateModel(model, key);
     };
 
@@ -760,9 +927,24 @@ export function createWorkspaceWindowLayer(
                         | HTMLIFrameElement
                         | null;
                     if (embed && embed.src !== iframeSrc) embed.src = iframeSrc;
+                    if (embed) {
+                        embed.title = titleForView(id, options.viewTitles);
+                        existing.model.title = titleForView(id, options.viewTitles);
+                        const titleEl = frame?.querySelector?.(".env-ui-window__title");
+                        if (titleEl) titleEl.textContent = titleForView(id, options.viewTitles);
+                    }
+                    existing.currentView = id;
+                    existing.params = { ...(existing.params || {}), ...params };
+                    existing.iframeReady = false;
+                    existing.pendingIframeView = undefined;
+                    existing.pendingIframeParams = undefined;
                 } catch {
                     /* ignore */
                 }
+                return;
+            }
+            if (existing.currentView && existing.currentView !== id) {
+                mountDomViewForWindow(existing, id, params, opts as ViewOptions | undefined);
                 return;
             }
             /* Re-apply src into an already-open markdown window. */
@@ -865,6 +1047,13 @@ export function createWorkspaceWindowLayer(
         disposeFrame = mountUiWindow(workspace, model, body, () => elevateModel(model, managedKey), {
             managedViewKey: managedKey,
             startNative: wantNative,
+            windowMenu: {
+                mainLabel: titleForView(id, options.viewTitles),
+                mainIcon: iconForManagedKey(id),
+                onSelect: (item) => {
+                    switchManagedWindowView(managedKey, item === "main" ? id : item);
+                }
+            },
             onDetach: () => {
                 detachWindow(managedKey);
             },
@@ -898,6 +1087,12 @@ export function createWorkspaceWindowLayer(
             exitNativeExcept(managedKey);
         }
 
+        const baseParams: Record<string, string> = {};
+        for (const [k, v] of Object.entries(params)) {
+            if (!v) continue;
+            if (k === "native" || k === "shell" || k === "frameless" || k === "view") continue;
+            baseParams[k] = String(v);
+        }
         const rec: ManagedWindow = {
             key: managedKey,
             model,
@@ -905,7 +1100,12 @@ export function createWorkspaceWindowLayer(
             disposeView: undefined,
             params: { ...params },
             disposeLayer: viewLayer ? () => viewLayer.dispose() : undefined,
-            iframe: Boolean(embedIframe)
+            iframe: Boolean(embedIframe),
+            currentView: id,
+            baseView: id,
+            baseParams,
+            viewHost: body,
+            iframeReady: false
         };
         managed.set(managedKey, rec);
         elevateModel(model, managedKey);
@@ -977,18 +1177,39 @@ export function createWorkspaceWindowLayer(
         openViewWindow(String(viewId), opts as ViewOptions | undefined);
     };
 
-    const onWindowMessage = (event: MessageEvent): void => {
-        const data = event.data as { type?: string } | null;
-        if (!data || data.type !== "cwsp:iframe-back") return;
+    const matchIframeSource = (
+        source: MessageEventSource | null
+    ): { key: string; rec: ManagedWindow; embed: HTMLIFrameElement } | null => {
         for (const [key, rec] of managed) {
             if (!rec.iframe) continue;
             const frame = findKeyedFrame(workspace, key);
             const embed = frame?.querySelector?.("iframe.wf-embed__frame") as HTMLIFrameElement | null;
-            if (embed?.contentWindow && embed.contentWindow === event.source) {
-                closeWindow(key);
-                return;
+            if (embed?.contentWindow && embed.contentWindow === source) {
+                return { key, rec, embed };
             }
         }
+        return null;
+    };
+
+    const onWindowMessage = (event: MessageEvent): void => {
+        const data = event.data as { type?: string } | null;
+        if (!data?.type) return;
+        if (data.type === "cwsp:iframe-ready") {
+            const hit = matchIframeSource(event.source);
+            if (!hit) return;
+            hit.rec.iframeReady = true;
+            const pending = hit.rec.pendingIframeView;
+            const pendingParams = hit.rec.pendingIframeParams || {};
+            if (pending) {
+                hit.rec.pendingIframeView = undefined;
+                hit.rec.pendingIframeParams = undefined;
+                sendIframeNavigate(hit.embed, pending, pendingParams);
+            }
+            return;
+        }
+        if (data.type !== "cwsp:iframe-back") return;
+        const hit = matchIframeSource(event.source);
+        if (hit) closeWindow(hit.key);
     };
     if (typeof globalThis.addEventListener === "function") {
         globalThis.addEventListener("message", onWindowMessage as EventListener);

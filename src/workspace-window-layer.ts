@@ -33,7 +33,11 @@ import { mountUiWindow, readEnvWindowZBoost } from "./window/window/mount-ui-win
 import type { EnvWindowTaskDescriptor } from "./components/taskbar/element/TaskBar.js";
 import { tryLaunchSiblingView } from "fl-ui/speed-dial/action-registry";
 import { buildSpeedDialViewPathHref, openInDetachedBrowserWindow } from "fl-ui/speed-dial/launcher-state";
-import { publicHrefForView } from "com/config/ecosystem-skus";
+import {
+    isCwspNativeHost,
+    isPwaIframeEmbedEnabled,
+    publicHrefForView
+} from "com/config/ecosystem-skus";
 
 /** Direct-child managed window tagged via {@link mountUiWindow}'s `managedViewKey`. */
 function findKeyedFrame(workspace: HTMLElement, key: string): HTMLElement | null {
@@ -115,6 +119,8 @@ type ManagedWindow = {
     params?: Record<string, string>;
     /** HTML-in-Canvas view layer cleanup. */
     disposeLayer?: () => void;
+    /** PWA iframe embed host (plain DOM, no canvas layer). */
+    iframe?: boolean;
 };
 
 const VIEW_TITLES: Record<string, string> = {
@@ -398,6 +404,55 @@ export function createWorkspaceWindowLayer(
         return true;
     };
 
+    const stashDetachPayload = (rawParams: Record<string, string>): string => {
+        const content = String(rawParams.content || "");
+        if (!content.trim()) return "";
+        const detachKey = `cwsp-detach-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        const payload = JSON.stringify({
+            content,
+            filename: rawParams.filename || rawParams.name || "",
+            source: rawParams.src || rawParams.source || rawParams.url || rawParams.path || ""
+        });
+        try {
+            globalThis.sessionStorage?.setItem?.(detachKey, payload);
+        } catch {
+            /* quota / non-DOM */
+        }
+        try {
+            globalThis.localStorage?.setItem?.(detachKey, payload);
+        } catch {
+            /* quota / non-DOM */
+        }
+        return detachKey;
+    };
+
+    const iframeEmbedHrefFor = (id: string, rawParams: Record<string, string>): string => {
+        if (!isPwaIframeEmbedEnabled() || isCwspNativeHost()) return "";
+        if (id === "browser" || id === "settings" || id === "history" || id === "home") return "";
+        const baseHref = publicHrefForView(id);
+        if (!baseHref) return "";
+        try {
+            const url = new URL(baseHref, globalThis.location?.href || undefined);
+            const detachKey = stashDetachPayload(rawParams);
+            if (detachKey) url.searchParams.set("detachKey", detachKey);
+            for (const [k, v] of Object.entries(rawParams)) {
+                if (!v) continue;
+                if (k === "content" || k === "native" || k === "shell" || k === "view" || k === "frameless") {
+                    continue;
+                }
+                if (url.searchParams.has(k)) continue;
+                url.searchParams.set(k, String(v));
+            }
+            if (!url.searchParams.has("view")) url.searchParams.set("view", id);
+            url.searchParams.delete("native");
+            url.searchParams.set("shell", "frameless");
+            url.searchParams.set("frameless", "1");
+            return url.href;
+        } catch {
+            return "";
+        }
+    };
+
     const detachHrefFor = (key: string, rec: ManagedWindow): string => {
         const rawParams = { ...(rec.params || {}) };
         const isBrowser = key.startsWith("browser:");
@@ -410,31 +465,28 @@ export function createWorkspaceWindowLayer(
             const external = liveUrl || readOpenViewExternalUrl({ params: rawParams });
             if (external && /^https?:\/\//i.test(external)) return external;
         }
+        if (rec.iframe) {
+            const frame = findKeyedFrame(workspace, key);
+            const embed = frame?.querySelector?.("iframe.wf-embed__frame") as HTMLIFrameElement | null;
+            const live = String(embed?.src || "").trim();
+            if (live && /^https?:\/\//i.test(live)) {
+                try {
+                    const u = new URL(live);
+                    u.searchParams.delete("frameless");
+                    if (u.searchParams.get("shell") === "frameless") u.searchParams.delete("shell");
+                    return u.href;
+                } catch {
+                    return live;
+                }
+            }
+        }
         const baseHref =
             publicHrefForView(id) || buildSpeedDialViewPathHref(id, true, { native: true });
         if (!baseHref) return "";
         try {
             const url = new URL(baseHref, globalThis.location?.href || undefined);
-            const content = String(rawParams.content || "");
-            if (content.trim()) {
-                const detachKey = `cwsp-detach-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-                const payload = JSON.stringify({
-                    content,
-                    filename: rawParams.filename || rawParams.name || "",
-                    source: rawParams.src || rawParams.source || rawParams.url || rawParams.path || ""
-                });
-                try {
-                    globalThis.sessionStorage?.setItem?.(detachKey, payload);
-                } catch {
-                    /* quota / non-DOM */
-                }
-                try {
-                    globalThis.localStorage?.setItem?.(detachKey, payload);
-                } catch {
-                    /* quota / non-DOM */
-                }
-                url.searchParams.set("detachKey", detachKey);
-            }
+            const detachKey = stashDetachPayload(rawParams);
+            if (detachKey) url.searchParams.set("detachKey", detachKey);
             for (const [k, v] of Object.entries(rawParams)) {
                 if (!v) continue;
                 if (k === "content" || k === "native" || k === "shell" || k === "view") continue;
@@ -585,7 +637,16 @@ export function createWorkspaceWindowLayer(
             String((opts as ViewOptions & { native?: unknown })?.native || "") === "1" ||
             String(params.native || "") === "1";
 
-        const existing = managed.get(managedKey);
+        const iframeSrc = iframeEmbedHrefFor(id, params);
+        let existing = managed.get(managedKey);
+        if (
+            existing &&
+            findKeyedFrame(workspace, managedKey) &&
+            Boolean(iframeSrc) !== Boolean(existing.iframe)
+        ) {
+            disposeManagedWindow(managedKey);
+            existing = undefined;
+        }
         if (existing && findKeyedFrame(workspace, managedKey)) {
             existing.params = { ...(existing.params || {}), ...params };
             elevateModel(existing.model, managedKey);
@@ -595,6 +656,18 @@ export function createWorkspaceWindowLayer(
                 existing.model.minimized.value = false;
                 existing.model.visible.value = true;
                 exitNativeExcept(managedKey);
+            }
+            if (iframeSrc) {
+                try {
+                    const frame = findKeyedFrame(workspace, managedKey);
+                    const embed = frame?.querySelector?.("iframe.wf-embed__frame") as
+                        | HTMLIFrameElement
+                        | null;
+                    if (embed && embed.src !== iframeSrc) embed.src = iframeSrc;
+                } catch {
+                    /* ignore */
+                }
+                return;
             }
             /* Re-apply src into an already-open markdown window. */
             if (isMarkdownViewManagedWindowKey(id)) {
@@ -652,24 +725,37 @@ export function createWorkspaceWindowLayer(
         }
 
         const loader = viewLoaderForId(id);
-        const viewLayer = DOM_ONLY_WINDOW_VIEW_IDS.has(id) ? null : createWindowViewCanvasLayer();
+        const viewLayer =
+            iframeSrc || DOM_ONLY_WINDOW_VIEW_IDS.has(id) ? null : createWindowViewCanvasLayer();
         const body = viewLayer?.host ?? document.createElement("div");
         body.classList.add("wf-view-host", "env-ui-window__view-host");
         body.setAttribute("part", "view-host");
-        /* WHY: async import can take a beat — never leave a blank native frame with no feedback. */
-        {
-            const loading = document.createElement("p");
-            loading.className = "wf-view-placeholder__hint";
-            loading.style.cssText = "margin:1rem;font:400 .9rem/1.4 system-ui,sans-serif;opacity:.8";
-            loading.textContent = `Loading ${titleForView(id, options.viewTitles)}…`;
-            body.append(loading);
-        }
-
         const offset = managed.size * 24;
         const title =
             id === "browser" && externalUrl
                 ? browserTitleFromUrl(externalUrl)
                 : titleForView(id, options.viewTitles);
+        let embedIframe: HTMLIFrameElement | null = null;
+        if (iframeSrc) {
+            body.classList.add("wf-embed-host");
+            body.style.padding = "0";
+            embedIframe = document.createElement("iframe");
+            embedIframe.className = "wf-embed__frame";
+            embedIframe.title = title;
+            embedIframe.src = iframeSrc;
+            embedIframe.allow = "fullscreen; clipboard-read; clipboard-write; geolocation";
+            embedIframe.setAttribute("allowfullscreen", "");
+            embedIframe.style.cssText =
+                "flex:1 1 auto;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;border:0;display:block;background:Canvas;";
+            body.append(embedIframe);
+        } else {
+            /* WHY: async import can take a beat — never leave a blank native frame with no feedback. */
+            const loading = document.createElement("p");
+            loading.className = "wf-view-placeholder__hint";
+            loading.style.cssText = "margin:1rem;font:400 .9rem/1.4 system-ui,sans-serif;opacity:.8";
+            loading.textContent = `Loading ${title}…`;
+            body.append(loading);
+        }
         const model = createChromeModel(title, {
             x: 72 + offset,
             y: 72 + offset,
@@ -722,10 +808,23 @@ export function createWorkspaceWindowLayer(
             disposeFrame,
             disposeView: undefined,
             params: { ...params },
-            disposeLayer: viewLayer ? () => viewLayer.dispose() : undefined
+            disposeLayer: viewLayer ? () => viewLayer.dispose() : undefined,
+            iframe: Boolean(embedIframe)
         };
         managed.set(managedKey, rec);
         elevateModel(model, managedKey);
+
+        if (embedIframe) {
+            const iframeEl = embedIframe;
+            rec.disposeView = () => {
+                try {
+                    iframeEl.src = "about:blank";
+                } catch {
+                    /* ignore */
+                }
+            };
+            return;
+        }
 
         const mountOpts: ViewOptions = { ...(opts || {}), shellContext };
         if (id === "browser" && externalUrl) {

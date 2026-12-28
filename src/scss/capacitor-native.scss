@@ -42,15 +42,22 @@ html[data-cwsp-native-shell="capacitor"] .env-shell-root {
     }
 
     /*
-     * Flat mobile windows (`data-no-titlebar`): one inset on the slotted body — covers settings tabs,
-     * markdown toolbar, explorer toolbar without per-view duplication.
+     * Flat mobile windows (`data-no-titlebar`): reserve the cutout inset on the drawable
+     * view root, never on the HTML-in-Canvas host itself. Canvas host padding shifts its
+     * child layout away from the canvas box and breaks hit-testing in WebView.
      */
     .env-shell-workspace ui-window.env-ui-window[managed][data-no-titlebar]:not([minimized]) > .env-ui-window__body {
-        padding-block-start: var(--cwsp-native-safe-top);
+        padding-block-start: 0;
         /* WHY: bottom inset is the OS 3-button / gesture pad — do not reserve it again. */
         padding-block-end: 0;
         box-sizing: border-box;
         background: var(--color-surface-container-low, var(--sv-surface-2, var(--ui-win-titlebar-bg, Canvas)));
+
+        > .wf-mounted-view,
+        > .wf-view-placeholder {
+            padding-block-start: var(--cwsp-native-safe-top, env(safe-area-inset-top, 0px));
+            box-sizing: border-box;
+        }
     }
 
     /*

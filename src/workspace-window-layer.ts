@@ -160,7 +160,7 @@ const VIEW_TITLES: Record<string, string> = {
 };
 
 /** Views whose complex interactive controls stay in plain DOM instead of HTML-in-Canvas. */
-const DOM_ONLY_WINDOW_VIEW_IDS = new Set(["settings"]);
+const DOM_ONLY_WINDOW_VIEW_IDS = new Set<string>();
 
 /** Stable managed-window key so each URL can have its own floating frame. */
 function browserWindowKey(url: string): string {

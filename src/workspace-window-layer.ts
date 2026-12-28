@@ -31,13 +31,20 @@ import { getOrCreateEnvironmentOverlayMount } from "./environment-overlay.ts";
 import { createWindowViewCanvasLayer } from "./canvas-layers.ts";
 import { mountUiWindow, readEnvWindowZBoost } from "./window/window/mount-ui-window.js";
 import type { EnvWindowTaskDescriptor } from "./components/taskbar/element/TaskBar.js";
-import { tryLaunchSiblingView } from "fl-ui/speed-dial/action-registry";
+import { launchEcosystemSku, tryLaunchSiblingView } from "fl-ui/speed-dial/action-registry";
 import { buildSpeedDialViewPathHref, openInDetachedBrowserWindow } from "fl-ui/speed-dial/launcher-state";
 import {
+    buildSchemeUrlForView,
+    clickCustomSchemeLink,
+    isAndroidBrowserSurface,
     isCwspNativeHost,
+    isPwaDetachAppLinkEnabled,
     isPwaIframeEmbedEnabled,
-    publicHrefForView
+    publicHrefForView,
+    pwaAppUrlForSku,
+    siblingSkuForView
 } from "com/config/ecosystem-skus";
+import { isPwaInstalledForSku } from "com/routing/pwa/pwa-install";
 
 /** Direct-child managed window tagged via {@link mountUiWindow}'s `managedViewKey`. */
 function findKeyedFrame(workspace: HTMLElement, key: string): HTMLElement | null {
@@ -433,7 +440,7 @@ export function createWorkspaceWindowLayer(
         if (!baseHref) return "";
         try {
             const url = new URL(baseHref, globalThis.location?.href || undefined);
-            const detachKey = stashDetachPayload(rawParams);
+            const detachKey = prebuiltDetachKey || stashDetachPayload(rawParams);
             if (detachKey) url.searchParams.set("detachKey", detachKey);
             for (const [k, v] of Object.entries(rawParams)) {
                 if (!v) continue;
@@ -453,7 +460,7 @@ export function createWorkspaceWindowLayer(
         }
     };
 
-    const detachHrefFor = (key: string, rec: ManagedWindow): string => {
+    const detachHrefFor = (key: string, rec: ManagedWindow, prebuiltDetachKey = ""): string => {
         const rawParams = { ...(rec.params || {}) };
         const isBrowser = key.startsWith("browser:");
         const id = isBrowser ? "browser" : normalizeMarkdownViewWindowId(key) || key;
@@ -499,16 +506,7 @@ export function createWorkspaceWindowLayer(
         }
     };
 
-    const detachWindow = (viewId: string): boolean => {
-        const key = normalizeMarkdownViewWindowId(String(viewId || ""));
-        const rec = managed.get(key);
-        if (!rec || !findKeyedFrame(workspace, key)) return false;
-        const href = detachHrefFor(key, rec);
-        if (!href) return false;
-        if (!openInDetachedBrowserWindow(href)) {
-            shellContext.showMessage?.("Unable to detach window (popup blocked?)");
-            return false;
-        }
+    const closeDetachedSourceWindow = (key: string): boolean => {
         const frame = findKeyedFrame(workspace, key);
         const close = (frame as HTMLElement & { closeWindow?: () => void } | null)?.closeWindow;
         if (frame && typeof close === "function") {
@@ -516,6 +514,99 @@ export function createWorkspaceWindowLayer(
             return true;
         }
         return disposeManagedWindow(key);
+    };
+
+    const detachViaAppLink = async (
+        id: string,
+        rawParams: Record<string, string>,
+        detachKey: string,
+        href: string
+    ): Promise<boolean> => {
+        if (!isPwaDetachAppLinkEnabled()) return false;
+        const sku = siblingSkuForView(id);
+        if (!sku) return false;
+        const schemeParams: Record<string, string> = { view: id };
+        if (detachKey) schemeParams.detachKey = detachKey;
+        const content = String(rawParams.content || "");
+        if (content) schemeParams.content = content;
+        for (const [k, v] of Object.entries(rawParams)) {
+            if (!v) continue;
+            if (k === "content" || k === "native" || k === "shell" || k === "view" || k === "frameless" || k === "detachKey") {
+                continue;
+            }
+            schemeParams[k] = String(v);
+        }
+        if (isCwspNativeHost()) {
+            try {
+                return await launchEcosystemSku(sku);
+            } catch {
+                return false;
+            }
+        }
+        const friendlyUrl = buildSchemeUrlForView(id, schemeParams, "friendly");
+        const protocolUrl = buildSchemeUrlForView(id, schemeParams, "protocol");
+        if (!friendlyUrl && !protocolUrl) return false;
+        const appUrl = pwaAppUrlForSku(sku);
+        const absoluteAppUrl = appUrl
+            ? new URL(appUrl, globalThis.location?.href || undefined).href
+            : href;
+        if (isAndroidBrowserSurface()) {
+            if (!friendlyUrl || content.length > 1800) return false;
+            return clickCustomSchemeLink(friendlyUrl, {
+                fallbackHref: absoluteAppUrl,
+                fallbackDelayMs: 1400
+            });
+        }
+        if (protocolUrl) {
+            try {
+                if (await isPwaInstalledForSku(sku)) {
+                    return clickCustomSchemeLink(protocolUrl);
+                }
+            } catch {
+                /* related-app probe unsupported */
+            }
+        }
+        return false;
+    };
+
+    const detachWindow = (viewId: string): boolean => {
+        const key = normalizeMarkdownViewWindowId(String(viewId || ""));
+        const rec = managed.get(key);
+        if (!rec || !findKeyedFrame(workspace, key)) return false;
+        const id = normalizeMarkdownViewWindowId(key) || key;
+        const rawParams = { ...(rec.params || {}) };
+        const detachKey = stashDetachPayload(rawParams);
+        const href = detachHrefFor(key, rec, detachKey);
+        if (!href) return false;
+        const useAppLink =
+            isPwaDetachAppLinkEnabled() && !key.startsWith("browser:") && Boolean(siblingSkuForView(id));
+        if (useAppLink) {
+            void detachViaAppLink(id, rawParams, detachKey, href)
+                .then((launched) => {
+                    if (disposed) return;
+                    if (launched) {
+                        closeDetachedSourceWindow(key);
+                        return;
+                    }
+                    if (!openInDetachedBrowserWindow(href)) {
+                        shellContext.showMessage?.("Unable to detach window (popup blocked?)");
+                        return;
+                    }
+                    closeDetachedSourceWindow(key);
+                })
+                .catch((err) => {
+                    console.warn("[workspace-window-layer] detach via app link failed", err);
+                    if (disposed) return;
+                    if (openInDetachedBrowserWindow(href)) closeDetachedSourceWindow(key);
+                    else shellContext.showMessage?.("Unable to detach window (popup blocked?)");
+                });
+            return true;
+        }
+        if (!openInDetachedBrowserWindow(href)) {
+            shellContext.showMessage?.("Unable to detach window (popup blocked?)");
+            return false;
+        }
+        return closeDetachedSourceWindow(key);
     };
 
     const openReaderWindow = (): void => {

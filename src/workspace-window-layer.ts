@@ -294,7 +294,8 @@ export function createWorkspaceWindowLayer(
                 icon: iconForManagedKey(m.key),
                 focused: focusedKey === m.key,
                 minimized: Boolean(m.model.minimized.value),
-                visible: Boolean(m.model.visible.value)
+                visible: Boolean(m.model.visible.value),
+                iframe: Boolean(m.iframe)
             });
         }
         return out;
@@ -433,7 +434,11 @@ export function createWorkspaceWindowLayer(
         return detachKey;
     };
 
-    const iframeEmbedHrefFor = (id: string, rawParams: Record<string, string>): string => {
+    const iframeEmbedHrefFor = (
+        id: string,
+        rawParams: Record<string, string>,
+        prebuiltDetachKey = ""
+    ): string => {
         if (!isPwaIframeEmbedEnabled() || isCwspNativeHost()) return "";
         if (id === "browser" || id === "settings" || id === "history" || id === "home") return "";
         const baseHref = publicHrefForView(id);
@@ -972,9 +977,31 @@ export function createWorkspaceWindowLayer(
         openViewWindow(String(viewId), opts as ViewOptions | undefined);
     };
 
+    const onWindowMessage = (event: MessageEvent): void => {
+        const data = event.data as { type?: string } | null;
+        if (!data || data.type !== "cwsp:iframe-back") return;
+        for (const [key, rec] of managed) {
+            if (!rec.iframe) continue;
+            const frame = findKeyedFrame(workspace, key);
+            const embed = frame?.querySelector?.("iframe.wf-embed__frame") as HTMLIFrameElement | null;
+            if (embed?.contentWindow && embed.contentWindow === event.source) {
+                closeWindow(key);
+                return;
+            }
+        }
+    };
+    if (typeof globalThis.addEventListener === "function") {
+        globalThis.addEventListener("message", onWindowMessage as EventListener);
+    }
+
     const dispose = (): void => {
         if (disposed) return;
         disposed = true;
+        try {
+            globalThis.removeEventListener?.("message", onWindowMessage as EventListener);
+        } catch {
+            /* ignore */
+        }
         if (taskingRaf) {
             cancelAnimationFrame(taskingRaf);
             taskingRaf = 0;

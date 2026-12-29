@@ -117,4 +117,8 @@
     pointer-events: auto;
 }
 
+.env-shell-workspace ui-window.env-ui-window:is([minimized], [hidden-window]) {
+    display: none;
+}
+
 /* Print unwrap for DWM + focused markdown lives in `print.scss`. */

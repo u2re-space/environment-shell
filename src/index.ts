@@ -194,6 +194,7 @@ export function mountEnvironmentChrome(
         shellRoot.toggleAttribute("data-standalone", standalone);
         shellRoot.toggleAttribute("data-status-overlay", statusOverlay);
         shellRoot.dataset.displayMode = displayMode;
+        shellRoot.dataset.chromeLayout = desktop ? "desktop" : "mobile";
         // INVARIANT: windows title spacer + overlay height share this token.
         shellRoot.style.setProperty(
             "--env-status-inset-top",
